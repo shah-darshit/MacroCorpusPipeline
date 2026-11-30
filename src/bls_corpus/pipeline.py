@@ -636,6 +636,7 @@ class Downloader:
 # -- layout and write ------------------------------------------------------
 
 INSPECTION_BYTES = 64 * 1024
+CSV_MAX_LINE_BYTES = 16 * 1024 * 1024
 PIPELINE_VERSION = 3
 SHARD_MAX_BYTES = 128 * 1024 * 1024
 SHARD_MAX_ROWS = 100_000
@@ -958,10 +959,13 @@ def _write_json(path: Path, payload) -> None:
 
 
 def _lines_sql(path: Path, encoding: str) -> str:
+    # Reserve space for four maximum-size lines. DuckDB's default would reserve
+    # sixteen, even for files whose records are only a few dozen bytes long.
     return (
         f"read_csv({_sql_str(str(path))}, columns={{'line':'VARCHAR'}}, "
         f"delim='\\x1f', quote='', escape='', header=false, auto_detect=false, "
-        f"encoding={_sql_str(encoding)}, strict_mode=true, ignore_errors=false, max_line_size=16777216) "
+        f"encoding={_sql_str(encoding)}, strict_mode=true, ignore_errors=false, "
+        f"max_line_size={CSV_MAX_LINE_BYTES}, buffer_size={4 * CSV_MAX_LINE_BYTES}) "
         f"WITH ORDINALITY AS t(line, rec)"
     )
 
@@ -1287,6 +1291,8 @@ class Engine:
             """)
         union_sql = " UNION ALL ".join(parts)
         active_rows = self.con.execute(f"SELECT count(*) FROM ({union_sql})").fetchone()[0]
+        # Equal minima and maxima detect identical rows without keeping a second
+        # hash table of distinct value/footnote pairs.
         self.con.execute(f"""
             CREATE TABLE observations AS
             SELECT series_id, year, period,
@@ -1294,9 +1300,9 @@ class Engine:
                    arg_min(footnote_codes, ord) AS footnote_codes,
                    arg_min(source_fields, ord) AS source_fields,
                    count(*)::BIGINT AS n,
-                   (count(DISTINCT struct_pack(
-                        v := coalesce(value_raw, chr(0)),
-                        f := coalesce(footnote_codes, chr(0)))) = 1) AS same
+                   (min(coalesce(value_raw, chr(0))) = max(coalesce(value_raw, chr(0)))
+                    AND min(coalesce(footnote_codes, chr(0))) =
+                        max(coalesce(footnote_codes, chr(0)))) AS same
             FROM ({union_sql})
             WHERE year BETWEEN 1 AND 9999 AND series_id <> '' AND period <> ''
               AND n_fields >= expected_fields AND extra = 0

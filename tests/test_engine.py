@@ -1,6 +1,8 @@
 import json
 from pathlib import Path
 
+import pytest
+
 from bls_corpus.pipeline import (
     load_series, process_catalog, read_observations, read_series, resolve_memory_limit,
 )
@@ -158,6 +160,36 @@ def test_identical_data_files_are_loaded_once(tmp_path):
     assert stats.identical_data_files == ["bd.data.0.Current"]
     assert stats.duplicate_identical >= 1
     assert load_series(out, "BDS1")["observations"][0]["value"] == "10"
+
+
+@pytest.mark.parametrize(
+    ("current_value", "current_footnote", "conflicts"),
+    [("10", "A", 0), ("11", "A", 1), ("10", "B", 1)],
+)
+def test_overlapping_observations_compare_value_and_footnote(
+    tmp_path, current_value, current_footnote, conflicts
+):
+    raw = tmp_path / "raw"
+    raw.mkdir()
+    (raw / "bd.series").write_text("series_id\nBDS1\n")
+    header = "series_id\tyear\tperiod\tvalue\tfootnote_codes\n"
+    (raw / "bd.data.1.AllData").write_text(
+        header + "BDS1\t2020\tQ01\t10\tA\nBDS1\t2020\tQ02\t20\t\n"
+    )
+    (raw / "bd.data.0.Current").write_text(
+        header + f"BDS1\t2020\tQ01\t{current_value}\t{current_footnote}\n"
+    )
+    out = tmp_path / "out"
+    if conflicts:
+        with pytest.raises(RuntimeError, match="1 conflicting observation keys"):
+            process_catalog(raw, out, "BD")
+        validation = json.loads((out / "validation.json").read_text())
+        assert validation["duplicate_conflicts"] == conflicts
+        return
+
+    stats, _ = process_catalog(raw, out, "BD")
+    assert stats.duplicate_identical == 1
+    assert stats.observations == 2
 
 
 def test_shards_roll_without_splitting_a_series(tmp_path, monkeypatch):
