@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import argparse
 import codecs
+import heapq
 import shutil
 import tempfile
 import hashlib
@@ -19,7 +20,6 @@ from datetime import datetime, timezone
 from email.utils import format_datetime
 from pathlib import Path
 
-import duckdb
 import httpx
 
 # -- settings --------------------------------------------------------------
@@ -958,22 +958,112 @@ def _write_json(path: Path, payload) -> None:
     os.replace(tmp, path)
 
 
-def _lines_sql(path: Path, encoding: str) -> str:
-    # Reserve space for four maximum-size lines. DuckDB's default would reserve
-    # sixteen, even for files whose records are only a few dozen bytes long.
+def _parse_bytes(text: str) -> int:
+    match = re.fullmatch(r"(\d+(?:\.\d+)?)\s*([KMGT]?B)?", text.strip(), re.IGNORECASE)
+    if not match:
+        return 1024 ** 3
+    number = float(match.group(1))
+    unit = (match.group(2) or "B").upper()
+    scale = {"": 1, "B": 1, "KB": 1024, "MB": 1024 ** 2, "GB": 1024 ** 3, "TB": 1024 ** 4}
+    return max(1, int(number * scale[unit]))
+
+
+def _scan_limits(memory_limit: str) -> tuple[int, int]:
+    """Keep the CSV reader reservation inside the DuckDB budget.
+
+    A fixed 64MB buffer is what makes a small limit fail immediately
+    ("could not allocate block of 61MB"). On a large limit the same reader
+    must still not pin a huge slice of the budget before the query starts.
+    """
+    budget = _parse_bytes(memory_limit)
+    max_line = min(CSV_MAX_LINE_BYTES, max(256 * 1024, budget // 16))
+    buffer = max(max_line + 65_536, min(budget // 8, 4 * max_line))
+    return max_line, buffer
+
+
+def _lines_sql(path: Path, encoding: str, max_line: int = 1024 * 1024,
+               buffer: int = 2 * 1024 * 1024) -> str:
     return (
         f"read_csv({_sql_str(str(path))}, columns={{'line':'VARCHAR'}}, "
         f"delim='\\x1f', quote='', escape='', header=false, auto_detect=false, "
         f"encoding={_sql_str(encoding)}, strict_mode=true, ignore_errors=false, "
-        f"max_line_size={CSV_MAX_LINE_BYTES}, buffer_size={4 * CSV_MAX_LINE_BYTES}) "
+        f"max_line_size={int(max_line)}, buffer_size={int(buffer)}) "
         f"WITH ORDINALITY AS t(line, rec)"
     )
 
 
-def _split_sql(path: Path, encoding: str, skip_header: bool = True) -> str:
+_MISSING_VALUES = {"", "-", "--", ".", "NA", "N/A", "(NA)", "null"}
+
+
+def _missing_value(value: str | None) -> bool:
+    return value is None or value.strip() in _MISSING_VALUES
+
+
+def _non_numeric(value: str | None) -> bool:
+    if _missing_value(value):
+        return False
+    try:
+        number = float(value.strip().replace(",", ""))
+    except ValueError:
+        return True
+    return number != number or number in {float("inf"), float("-inf")}
+
+
+def _period_kind(period: str | None) -> str:
+    if period is None:
+        return "unknown_period"
+    if re.fullmatch(r"M(0[1-9]|1[0-2])", period):
+        return "monthly"
+    if period in {"M13", "Q05", "S03"}:
+        return "annual_average"
+    if re.fullmatch(r"Q0[1-4]", period):
+        return "quarterly"
+    if period in {"S01", "S02"}:
+        return "semiannual"
+    if period in {"A01", "ANN", "A"}:
+        return "annual"
+    return "unknown_period"
+
+
+def _iter_tsv_rows(path: Path, encoding: str):
+    """Yield stripped fields from a BLS file, skipping the header and blank lines."""
+    with path.open(encoding=encoding, newline="") as handle:
+        handle.readline()
+        for line in handle:
+            if not line.strip():
+                continue
+            yield [field.strip() for field in line.rstrip("\r\n").split("\t")]
+
+
+def _count_tsv_rows(path: Path, encoding: str) -> int:
+    count = 0
+    with path.open(encoding=encoding, newline="") as handle:
+        handle.readline()
+        for line in handle:
+            if line.strip():
+                count += 1
+    return count
+
+
+def _observation_json(group: dict) -> str:
+    payload = {
+        "series_id": group["series_id"],
+        "year": str(group["year"]),
+        "period": group["period"],
+        "value": group["value"],
+        "footnote_codes": group["footnote"] or "",
+    }
+    if group["source_fields"]:
+        payload.update(json.loads(group["source_fields"]))
+    return json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
+
+
+def _split_sql(path: Path, encoding: str, skip_header: bool = True,
+               max_line: int = 1024 * 1024, buffer: int = 2 * 1024 * 1024) -> str:
     where = "rec > 1 AND " if skip_header else ""
     return (
-        f"SELECT rec, string_split(line, chr(9)) AS f FROM {_lines_sql(path, encoding)} "
+        f"SELECT rec, string_split(line, chr(9)) AS f FROM "
+        f"{_lines_sql(path, encoding, max_line, buffer)} "
         f"WHERE {where}line IS NOT NULL AND trim(line) <> ''"
     )
 
@@ -1086,37 +1176,15 @@ class Engine:
         self.out_dir = Path(out_dir)
         self.program = program.upper()
         self.memory_limit = resolve_memory_limit(memory_limit)
+        self.threads = int(threads)
         self.out_dir.mkdir(parents=True, exist_ok=True)
-        self.db_path = self.out_dir / "work.duckdb"
-        if self.db_path.exists():
-            self.db_path.unlink()
-        self.con = duckdb.connect(str(self.db_path))
-        self.con.execute(f"SET memory_limit={_sql_str(self.memory_limit)}")
-        self.con.execute(f"SET threads={int(threads)}")
-        self.con.execute("SET preserve_insertion_order=false")
-        spill = self.out_dir / "spill"
-        spill.mkdir(exist_ok=True)
-        self.con.execute(f"SET temp_directory={_sql_str(str(spill))}")
-        self.con.execute("""
-            CREATE MACRO period_kind(p) AS (
-              CASE
-                WHEN p IS NULL THEN 'unknown_period'
-                WHEN regexp_matches(p, '^M(0[1-9]|1[0-2])$') THEN 'monthly'
-                WHEN p IN ('M13', 'Q05', 'S03') THEN 'annual_average'
-                WHEN regexp_matches(p, '^Q0[1-4]$') THEN 'quarterly'
-                WHEN p IN ('S01', 'S02') THEN 'semiannual'
-                WHEN p IN ('A01', 'ANN', 'A') THEN 'annual'
-                ELSE 'unknown_period'
-              END
-            );
-        """)
         self.map_tables: dict[str, MappingSpec] = {}
         self.observation_fields: list[str] = []
         self.identical_data_files: list[str] = []
         self.skipped_identical_rows = 0
 
     def close(self) -> None:
-        self.con.close()
+        return None
 
     def process(self, schema: ProgramSchema | None = None,
                 file_receipts: list[dict] | None = None) -> ProcessResult:
@@ -1126,10 +1194,10 @@ class Engine:
         if missing:
             raise RuntimeError(f"{self.program}: missing required pieces: {', '.join(missing)}")
         self.schema = schema
-        self._load_catalog(schema)
-        self._load_mappings(schema)
-        self._load_footnotes(schema)
-        self._load_observations(schema, file_receipts or [])
+        # The BLS files are already the table, grouped by series_id. Copying
+        # every series and every value into DuckDB (or a second sorted file)
+        # is a full extra copy of hundreds of millions of rows.
+        self._stream_publish(schema, file_receipts or [])
         stats = self._stats()
         self.stats = stats
         if stats.orphan_observations or stats.malformed_rows or stats.duplicate_conflicts:
@@ -1141,92 +1209,294 @@ class Engine:
         stats.elapsed_s = time.perf_counter() - started
         return stats
 
-    def _load_catalog(self, schema: ProgramSchema) -> None:
-        path = self.raw_dir / schema.catalog_path
-        n = len(schema.catalog_columns)
-        selects = ", ".join(
-            f"trim(f[{i}]) AS {_ident(col)}"
-            for i, col in enumerate(schema.catalog_columns, start=1)
-        )
-        self.con.execute(f"""
-            CREATE TABLE catalog AS
-            SELECT {selects},
-                   (series_id IS NOT NULL AND series_id <> ''
-                    AND len(f) >= {n}
-                    AND len(list_filter(f[{n}+1:], lambda x: trim(x) <> '')) = 0
-                    AND regexp_full_match(series_id, '[A-Za-z0-9_-][A-Za-z0-9_.-]*')
-                    AND series_id NOT IN ('.', '..')) AS ok
-            FROM ({_split_sql(path, read_header(path)[1])})
-        """)
-        bad = self.con.execute("SELECT count(*) FROM catalog WHERE NOT ok").fetchone()[0]
-        duplicates = self.con.execute(
-            "SELECT count(*) FROM (SELECT series_id FROM catalog WHERE ok "
-            "GROUP BY 1 HAVING count(*) > 1)").fetchone()[0]
+    def _stream_publish(self, schema: ProgramSchema, receipts: list[dict]) -> None:
+        """Write series and observation shards from the raw files in one pass.
+
+        Only the series id currently being read is held. Output is appended
+        directly, so there is no second copy of the values on disk.
+        """
+        self.observation_fields = sorted({
+            c for item in schema.data_files for c in item["columns"]
+            if c.lower() not in {"series_id", "year", "period", "value", "footnote_codes"}
+        })
+        maps = self._load_map_indexes(schema)
+        self._joins = []
+        self._label_receipts = self._write_label_files(maps)
+        self._prepare_data_files(schema, receipts)
+        series_path = self.raw_dir / schema.catalog_path
+        _, series_encoding = read_header(series_path)
+        series_rows = self._iter_catalog(series_path, schema, series_encoding)
+        observations = self._merge_observations()
+        series_writer = _ShardWriter(self.out_dir / "series", "series")
+        obs_writer = _ShardWriter(self.out_dir / "observations", "observations")
+        kept = identical = conflicts = removed = 0
+        missing = nonnum = unknown = orphans = 0
+        year_min = year_max = None
+        empty = 0
+        series_count = 0
+        series = next(series_rows, None)
+        obs = next(observations, None)
+
+        def emit_obs(group: dict) -> None:
+            nonlocal kept, identical, conflicts, removed, missing, nonnum, unknown
+            nonlocal orphans, year_min, year_max
+            kept += 1
+            removed += group["n"] - 1
+            if group["same"]:
+                identical += group["n"] - 1
+            else:
+                conflicts += 1
+            value = group["value"]
+            if _missing_value(value):
+                missing += 1
+            elif _non_numeric(value):
+                nonnum += 1
+            if _period_kind(group["period"]) == "unknown_period":
+                unknown += 1
+            year = group["year"]
+            year_min = year if year_min is None else min(year_min, year)
+            year_max = year if year_max is None else max(year_max, year)
+            orphans += 1
+            obs_writer.write(group["series_id"], _observation_json(group))
+
+        while series is not None or obs is not None:
+            if series is None or (obs is not None and obs["series_id"] < series[0]):
+                emit_obs(obs)
+                obs = next(observations, None)
+                continue
+            sid, values = series
+            series_count += 1
+            self._note_joins(maps, values)
+            n = 0
+            if obs is not None and obs["series_id"] == sid:
+                while obs is not None and obs["series_id"] == sid:
+                    emit_obs(obs)
+                    orphans -= 1
+                    n += 1
+                    obs = next(observations, None)
+            if n == 0:
+                empty += 1
+            row = dict(values)
+            row["observation_count"] = n
+            series_writer.write(sid, json.dumps(row, ensure_ascii=False, separators=(",", ":")))
+            series = next(series_rows, None)
+
+        self._series_shards = series_writer.close()
+        self._obs_shards = obs_writer.close()
+        self._empty = empty
+        self._series_count = series_count
+        self._obs_rows_in = self._obs_active_rows + self.skipped_identical_rows
+        self._folded = {
+            "kept": kept,
+            "identical": identical + self.skipped_identical_rows,
+            "conflicts": conflicts,
+            "removed": removed + self.skipped_identical_rows,
+            "missing": missing, "nonnum": nonnum, "unknown": unknown,
+            "orphans": orphans, "year_min": year_min, "year_max": year_max,
+        }
+        self._joins = self._join_records(maps, schema)
+
+    def _load_map_indexes(self, schema: ProgramSchema) -> list[dict]:
+        indexes = []
+        self.map_tables = {}
+        for spec in schema.mappings:
+            if not spec.key_columns or not spec.label_col:
+                continue
+            rows = []
+            lookup: dict[tuple, str | None] = {}
+            for fields in self._mapping_field_rows(spec):
+                row = {col: fields[i] if i < len(fields) else "" for i, col in enumerate(spec.columns)}
+                stored = {col: row.get(col) or "" for col in spec.key_columns}
+                label = row.get(spec.label_col) or None
+                stored[spec.label_col] = label
+                key = tuple(stored[col] for col in spec.key_columns)
+                if key in lookup:
+                    raise RuntimeError(f"{spec.path}: duplicate lookup keys for {spec.key_columns}")
+                lookup[key] = label
+                rows.append(stored)
+            indexes.append({"spec": spec, "rows": rows, "lookup": lookup,
+                            "matched": 0, "blank": 0, "unmatched": 0})
+            self.map_tables[spec.table] = spec
+        return indexes
+
+    def _mapping_field_rows(self, spec: MappingSpec):
+        path = self.raw_dir / spec.path
+        if spec.layout == "legacy":
+            yield from legacy_mapping_rows(path, spec.encoding)
+            return
+        yield from _iter_tsv_rows(path, spec.encoding)
+
+    def _write_label_files(self, maps: list[dict]) -> list[dict]:
+        labels_dir = self.out_dir / "labels"
+        labels_dir.mkdir(parents=True, exist_ok=True)
+        receipts = []
+        for item in maps:
+            spec = item["spec"]
+            cols = list(spec.key_columns) + [spec.label_col]
+            payload = {
+                "file": spec.path,
+                "catalog_columns": spec.catalog_keys,
+                "lookup_columns": spec.key_columns,
+                "label_column": spec.label_col,
+                "rows": [{col: row.get(col) for col in cols} for row in item["rows"]],
+            }
+            path = labels_dir / f"{spec.table}.json"
+            _write_json(path, payload)
+            receipts.append({
+                "path": f"labels/{spec.table}.json",
+                "table": spec.table,
+                "sha256": sha256_file(path),
+                "size": path.stat().st_size,
+                "rows": len(item["rows"]),
+            })
+        return receipts
+
+    def _note_joins(self, maps: list[dict], values: dict) -> None:
+        for item in maps:
+            spec = item["spec"]
+            if any(not values.get(col) for col in spec.catalog_keys):
+                item["blank"] += 1
+                continue
+            label = item["lookup"].get(tuple(values.get(col, "") for col in spec.catalog_keys))
+            if label is not None:
+                item["matched"] += 1
+            else:
+                item["unmatched"] += 1
+
+    def _join_records(self, maps: list[dict], schema: ProgramSchema) -> list[dict]:
+        joins = []
+        used = set(schema.catalog_columns)
+        ordered = sorted(maps, key=lambda item: -len(item["spec"].key_columns))
+        for item in ordered:
+            spec = item["spec"]
+            joins.append({
+                "file": spec.path, "catalog_column": spec.links_to[0],
+                "catalog_columns": spec.catalog_keys, "lookup_columns": spec.key_columns,
+                **({"context_column": spec.context_column} if spec.context_column else {}),
+                "label_column": spec.label_col, "exported": spec.label_col not in used,
+                "matched": item["matched"], "blank": item["blank"], "unmatched": item["unmatched"],
+                "label_path": f"labels/{spec.table}.json",
+            })
+            used.add(spec.label_col)
+        return joins
+
+    def _prepare_data_files(self, schema: ProgramSchema, receipts: list[dict]) -> None:
+        seen: dict[str, str] = {}
+        self._active_data: list[dict] = []
+        self.identical_data_files = []
+        self.skipped_identical_rows = 0
+        self._obs_active_rows = 0
+        self._obs_valid = 0
+        for item in schema.data_files:
+            digest = self._digest_for(item["path"], receipts)
+            if digest and digest in seen:
+                self.identical_data_files.append(item["path"])
+                self.skipped_identical_rows += _count_tsv_rows(
+                    self.raw_dir / item["path"], item["encoding"])
+                continue
+            if digest:
+                seen[digest] = item["path"]
+            self._active_data.append(item)
+        if not self._active_data:
+            raise RuntimeError(f"{self.program}: no observation files left after "
+                               f"skipping identical copies")
+
+    def _iter_catalog(self, path: Path, schema: ProgramSchema, encoding: str):
+        columns = schema.catalog_columns
+        width = len(columns)
+        id_at = columns.index("series_id")
+        previous = None
+        bad = duplicates = 0
+        for fields in _iter_tsv_rows(path, encoding):
+            extra = [c for c in fields[width:] if c]
+            sid = fields[id_at] if id_at < len(fields) else ""
+            ok = (len(fields) >= width and not extra and bool(sid)
+                  and sid not in {".", ".."}
+                  and re.fullmatch(r"[A-Za-z0-9_-][A-Za-z0-9_.-]*", sid) is not None)
+            if not ok:
+                bad += 1
+                continue
+            if previous is not None and sid < previous:
+                raise RuntimeError(f"{path.name} is not grouped by series_id; "
+                                   f"{previous!r} is followed by {sid!r}")
+            if sid == previous:
+                duplicates += 1
+                continue
+            previous = sid
+            yield sid, {col: fields[i] for i, col in enumerate(columns)}
         if bad or duplicates:
             raise RuntimeError(f"invalid catalog: {bad} malformed rows, "
                                f"{duplicates} duplicate IDs")
-        self.con.execute("DELETE FROM catalog WHERE NOT ok")
-        self.con.execute("ALTER TABLE catalog DROP COLUMN ok")
 
-    def _map_table_name(self, mapping: MappingSpec) -> str:
-        return f"map_{_ident(mapping.table)}"
-
-    def _load_mappings(self, schema: ProgramSchema) -> None:
-        self.map_tables = {}
-        for m in schema.mappings:
-            if not m.key_columns or not m.label_col:
+    def _merge_observations(self):
+        heap: list[tuple] = []
+        for order, item in enumerate(self._active_data):
+            stream = self._iter_observations(item, order)
+            try:
+                row = next(stream)
+            except StopIteration:
                 continue
-            table = self._map_table_name(m)
-            key_defs = ", ".join(f"{_ident(c)} VARCHAR" for c in m.key_columns)
-            self.con.execute(
-                f"CREATE TABLE {table} ({key_defs}, {_ident(m.label_col)} VARCHAR)")
-            path = self.raw_dir / m.path
-            if m.layout == "legacy":
-                batch = []
-                for row in legacy_mapping_rows(path, m.encoding):
-                    keys = [row[m.columns.index(k)] for k in m.key_columns]
-                    label = row[m.columns.index(m.label_col)] or None
-                    batch.append(tuple(keys + [label]))
-                    if len(batch) == 1000:
-                        self.con.executemany(
-                            f"INSERT INTO {table} VALUES ({', '.join('?' for _ in batch[0])})",
-                            batch)
-                        batch.clear()
-                if batch:
-                    self.con.executemany(
-                        f"INSERT INTO {table} VALUES ({', '.join('?' for _ in batch[0])})",
-                        batch)
-            else:
-                key_expr = ", ".join(f"trim(f[{m.columns.index(k)+1}])" for k in m.key_columns)
-                label_i = m.columns.index(m.label_col) + 1
-                self.con.execute(f"""
-                    INSERT INTO {table}
-                    SELECT {key_expr}, nullif(trim(f[{label_i}]), '')
-                    FROM ({_split_sql(path, m.encoding)})
-                """)
-            key_cols = ", ".join(_ident(c) for c in m.key_columns)
-            ambiguous = self.con.execute(
-                f"SELECT count(*) FROM (SELECT {key_cols} FROM {table} "
-                f"GROUP BY {key_cols} HAVING count(*) > 1)").fetchone()[0]
-            if ambiguous:
-                raise RuntimeError(f"{m.path}: {ambiguous} duplicate lookup keys "
-                                   f"for {m.key_columns}")
-            self.map_tables[m.table] = m
+            heapq.heappush(heap, (row["key"], order, row, stream))
+        current = None
+        while heap:
+            _key, order, row, stream = heapq.heappop(heap)
+            try:
+                nxt = next(stream)
+                heapq.heappush(heap, (nxt["key"], order, nxt, stream))
+            except StopIteration:
+                pass
+            group_key = (row["series_id"], row["year"], row["period"])
+            if current is not None and current["group"] == group_key:
+                current["n"] += 1
+                if row["mark_v"] != current["mark_v"] or row["mark_f"] != current["mark_f"]:
+                    current["same"] = False
+                continue
+            if current is not None:
+                yield current
+            current = {"group": group_key, "series_id": row["series_id"], "year": row["year"],
+                       "period": row["period"], "value": row["value"], "footnote": row["footnote"],
+                       "source_fields": row["source_fields"], "n": 1, "same": True,
+                       "mark_v": row["mark_v"], "mark_f": row["mark_f"]}
+        if current is not None:
+            yield current
 
-    def _load_footnotes(self, schema: ProgramSchema) -> None:
-        self.con.execute(
-            "CREATE TABLE footnotes (footnote_code VARCHAR, footnote_text VARCHAR, "
-            "source_file VARCHAR)")
-        if not schema.footnote_path:
-            return
-        path = self.raw_dir / schema.footnote_path
-        header, encoding = read_header(path)
-        text_i = 2 if len(header) > 1 else 1
-        self.con.execute(f"""
-            INSERT INTO footnotes
-            SELECT trim(f[1]), trim(f[{text_i}]), {_sql_str(schema.footnote_path)}
-            FROM ({_split_sql(path, encoding)})
-        """)
+    def _iter_observations(self, item: dict, order: int):
+        cols = {c.lower(): i for i, c in enumerate(item["columns"])}
+        width = len(item["columns"])
+        extra_at = [i for i, c in enumerate(item["columns"])
+                    if c.lower() not in {"series_id", "year", "period", "value", "footnote_codes"}]
+        previous = None
+        path = self.raw_dir / item["path"]
+        for rec, fields in enumerate(_iter_tsv_rows(path, item["encoding"]), start=1):
+            self._obs_active_rows += 1
+            extra = [c for c in fields[width:] if c]
+            if len(fields) < width or extra:
+                continue
+            sid = fields[cols["series_id"]]
+            period = fields[cols["period"]]
+            try:
+                year = int(fields[cols["year"]])
+            except ValueError:
+                year = None
+            if not sid or not period or year is None or not 1 <= year <= 9999:
+                continue
+            self._obs_valid += 1
+            value = fields[cols["value"]]
+            footnote = fields[cols["footnote_codes"]] if "footnote_codes" in cols else ""
+            source = None
+            if extra_at:
+                source = json.dumps({item["columns"][i]: fields[i] for i in extra_at},
+                                    ensure_ascii=False, separators=(",", ":"))
+            key = (sid, year, period, order, rec)
+            if previous is not None and key < previous:
+                raise RuntimeError(f"{item['path']} is not grouped by series_id, year, period; "
+                                   f"refusing to build a second sorted copy")
+            previous = key
+            yield {"key": key, "series_id": sid, "year": year, "period": period,
+                   "value": value, "footnote": footnote, "source_fields": source,
+                   "mark_v": value if value is not None else "\x00",
+                   "mark_f": footnote if footnote is not None else "\x00"}
+
 
     def _digest_for(self, name: str, receipts: list[dict]) -> str | None:
         for receipt in receipts:
@@ -1235,223 +1505,29 @@ class Engine:
         path = self.raw_dir / name
         return sha256_file(path) if path.exists() else None
 
-    def _load_observations(self, schema: ProgramSchema, receipts: list[dict]) -> None:
-        self.observation_fields = sorted({
-            c for item in schema.data_files for c in item["columns"]
-            if c.lower() not in {"series_id", "year", "period", "value", "footnote_codes"}
-        })
-        seen: dict[str, str] = {}
-        active: list[dict] = []
-        self.identical_data_files = []
-        self.skipped_identical_rows = 0
-        for item in schema.data_files:
-            digest = self._digest_for(item["path"], receipts)
-            if digest and digest in seen:
-                self.identical_data_files.append(item["path"])
-                # Count rows without loading values so stats stay honest.
-                path = self.raw_dir / item["path"]
-                n = self.con.execute(
-                    f"SELECT count(*) FROM ({_split_sql(path, item['encoding'])})"
-                ).fetchone()[0]
-                self.skipped_identical_rows += int(n)
-                continue
-            if digest:
-                seen[digest] = item["path"]
-            active.append(item)
-        if not active:
-            raise RuntimeError(f"{self.program}: no observation files left after "
-                               f"skipping identical copies")
-
-        parts = []
-        for order, item in enumerate(active):
-            cols = {c.lower(): i + 1 for i, c in enumerate(item["columns"])}
-            get = lambda name, cols=cols: f"trim(f[{cols[name]}])"
-            fn_expr = get("footnote_codes") if "footnote_codes" in cols else "''"
-            extra_cols = [(c, i + 1) for i, c in enumerate(item["columns"])
-                          if c.lower() not in {"series_id", "year", "period", "value",
-                                               "footnote_codes"}]
-            if extra_cols:
-                extras = ", ".join(f"{_sql_str(c)}, trim(f[{i}])" for c, i in extra_cols)
-                fields_expr = f"CAST(json_object({extras}) AS VARCHAR)"
-            else:
-                fields_expr = "CAST(NULL AS VARCHAR)"
-            n = len(item["columns"])
-            parts.append(f"""
-                SELECT {get('series_id')} AS series_id,
-                       TRY_CAST({get('year')} AS INTEGER) AS year,
-                       {get('period')} AS period,
-                       {get('value')} AS value_raw,
-                       {fn_expr} AS footnote_codes,
-                       {fields_expr} AS source_fields,
-                       ({order}::BIGINT * 1099511627776 + rec) AS ord,
-                       len(f) AS n_fields,
-                       len(list_filter(f[{n}+1:], lambda x: trim(x) <> '')) AS extra,
-                       {n} AS expected_fields
-                FROM ({_split_sql(self.raw_dir / item['path'], item['encoding'])})
-            """)
-        union_sql = " UNION ALL ".join(parts)
-        active_rows = self.con.execute(f"SELECT count(*) FROM ({union_sql})").fetchone()[0]
-        # Equal minima and maxima detect identical rows without keeping a second
-        # hash table of distinct value/footnote pairs.
-        self.con.execute(f"""
-            CREATE TABLE observations AS
-            SELECT series_id, year, period,
-                   arg_min(value_raw, ord) AS value_raw,
-                   arg_min(footnote_codes, ord) AS footnote_codes,
-                   arg_min(source_fields, ord) AS source_fields,
-                   count(*)::BIGINT AS n,
-                   (min(coalesce(value_raw, chr(0))) = max(coalesce(value_raw, chr(0)))
-                    AND min(coalesce(footnote_codes, chr(0))) =
-                        max(coalesce(footnote_codes, chr(0)))) AS same
-            FROM ({union_sql})
-            WHERE year BETWEEN 1 AND 9999 AND series_id <> '' AND period <> ''
-              AND n_fields >= expected_fields AND extra = 0
-            GROUP BY series_id, year, period
-        """)
-        self._obs_rows_in = int(active_rows) + self.skipped_identical_rows
-        self._obs_valid = int(self.con.execute(
-            "SELECT coalesce(sum(n), 0) FROM observations").fetchone()[0])
-        self._obs_active_rows = int(active_rows)
-
     def _stats(self) -> ProcessResult:
-        kept = self.con.execute("SELECT count(*) FROM observations").fetchone()[0]
-        identical, conflicts, removed = self.con.execute("""
-            SELECT coalesce(sum(n - 1) FILTER (WHERE same), 0),
-                   count(*) FILTER (WHERE NOT same),
-                   coalesce(sum(n - 1), 0)
-            FROM observations
-        """).fetchone()
-        identical = int(identical) + self.skipped_identical_rows
-        removed = int(removed) + self.skipped_identical_rows
-        missing, nonnum, unknown = self.con.execute("""
-            SELECT count(*) FILTER (
-                     WHERE value_raw IS NULL OR trim(value_raw) IN
-                       ('', '-', '--', '.', 'NA', 'N/A', '(NA)', 'null')),
-                   count(*) FILTER (
-                     WHERE value_raw IS NOT NULL
-                       AND trim(value_raw) NOT IN
-                         ('', '-', '--', '.', 'NA', 'N/A', '(NA)', 'null')
-                       AND (TRY_CAST(replace(value_raw, ',', '') AS DOUBLE) IS NULL
-                            OR NOT isfinite(TRY_CAST(replace(value_raw, ',', '') AS DOUBLE)))),
-                   count(*) FILTER (WHERE period_kind(period) = 'unknown_period')
-            FROM observations
-        """).fetchone()
-        series = self.con.execute("SELECT count(*) FROM catalog").fetchone()[0]
-        orphans = self.con.execute(
-            "SELECT count(*) FROM observations o ANTI JOIN catalog c "
-            "ON c.series_id = o.series_id").fetchone()[0]
+        folded = self._folded
         malformed = self._obs_active_rows - self._obs_valid
         return ProcessResult(
-            program=self.program, series=series, observations=kept,
+            program=self.program, series=self._series_count, observations=folded["kept"],
             rows_in=int(self._obs_rows_in),
-            duplicate_identical=identical, duplicate_conflicts=int(conflicts),
-            duplicate_rows_removed=removed, orphan_observations=orphans,
-            malformed_rows=max(0, malformed), missing_values=missing,
-            non_numeric_values=nonnum, unknown_periods=unknown,
+            duplicate_identical=folded["identical"],
+            duplicate_conflicts=folded["conflicts"],
+            duplicate_rows_removed=folded["removed"],
+            orphan_observations=folded["orphans"],
+            malformed_rows=max(0, malformed), missing_values=folded["missing"],
+            non_numeric_values=folded["nonnum"], unknown_periods=folded["unknown"],
             identical_data_files=list(self.identical_data_files),
         )
-
-    def _join_stats(self, schema: ProgramSchema) -> list[dict]:
-        joins = []
-        used = {_ident(c) for c in schema.catalog_columns}
-        for m in sorted(self.map_tables.values(), key=lambda m: -len(m.key_columns)):
-            table = self._map_table_name(m)
-            blank = " OR ".join(
-                f"c.{_ident(c)} IS NULL OR c.{_ident(c)} = ''" for c in m.catalog_keys)
-            on = " AND ".join(
-                f"c.{_ident(a)} = mp.{_ident(b)}"
-                for a, b in zip(m.catalog_keys, m.key_columns))
-            matched, blanks, unmatched = self.con.execute(f"""
-                SELECT count(*) FILTER (WHERE NOT ({blank}) AND mp.{_ident(m.label_col)} IS NOT NULL),
-                       count(*) FILTER (WHERE {blank}),
-                       count(*) FILTER (WHERE NOT ({blank}) AND mp.{_ident(m.label_col)} IS NULL)
-                FROM catalog c LEFT JOIN {table} mp ON {on}
-            """).fetchone()
-            alias = _ident(m.label_col)
-            joins.append({
-                "file": m.path, "catalog_column": m.links_to[0],
-                "catalog_columns": m.catalog_keys, "lookup_columns": m.key_columns,
-                **({"context_column": m.context_column} if m.context_column else {}),
-                "label_column": m.label_col, "exported": alias not in used,
-                "matched": matched, "blank": blanks, "unmatched": unmatched,
-                "label_path": f"labels/{m.table}.json",
-            })
-            if alias not in used:
-                used.add(alias)
-        return joins
-
-    def _write_labels(self, schema: ProgramSchema) -> list[dict]:
-        labels_dir = self.out_dir / "labels"
-        labels_dir.mkdir(parents=True, exist_ok=True)
-        receipts = []
-        for m in self.map_tables.values():
-            table = self._map_table_name(m)
-            cols = list(m.key_columns) + [m.label_col]
-            rows = self.con.execute(
-                f"SELECT {', '.join(_ident(c) for c in cols)} FROM {table}").fetchall()
-            payload = {
-                "file": m.path,
-                "catalog_columns": m.catalog_keys,
-                "lookup_columns": m.key_columns,
-                "label_column": m.label_col,
-                "rows": [dict(zip(cols, row)) for row in rows],
-            }
-            path = labels_dir / f"{m.table}.json"
-            _write_json(path, payload)
-            receipts.append({
-                "path": f"labels/{m.table}.json",
-                "table": m.table,
-                "sha256": sha256_file(path),
-                "size": path.stat().st_size,
-                "rows": len(rows),
-            })
-        return receipts
-
-    def _stream_shards(self, sql: str, kind: str) -> list[dict]:
-        writer = _ShardWriter(self.out_dir / kind, kind)
-        result = self.con.execute(sql)
-        while True:
-            batch = result.fetchmany(50_000)
-            if not batch:
-                break
-            for series_id, line in batch:
-                writer.write(series_id, line)
-        return writer.close()
 
     def export_series(self, schema: ProgramSchema,
                       extra: dict | None = None) -> Path:
         extra = extra or {}
-        joins = self._join_stats(schema)
-        label_receipts = self._write_labels(schema)
-
-        catalog_fields = ", ".join(
-            f"{_ident(c)} := c.{_ident(c)}" for c in schema.catalog_columns)
-        series_sql = f"""
-            SELECT c.series_id,
-                   CAST(to_json(struct_pack(
-                       {catalog_fields},
-                       observation_count := coalesce(o.n, 0)
-                   )) AS VARCHAR) AS line
-            FROM catalog c
-            LEFT JOIN (SELECT series_id, count(*)::BIGINT AS n
-                       FROM observations GROUP BY 1) o USING (series_id)
-            ORDER BY c.series_id
-        """
-        base_obs = ("struct_pack(series_id := series_id, year := CAST(year AS VARCHAR), "
-                    "period := period, value := value_raw, "
-                    "footnote_codes := coalesce(footnote_codes, ''))")
-        obs_sql = f"""
-            SELECT series_id,
-                   CASE WHEN source_fields IS NULL
-                        THEN CAST(to_json({base_obs}) AS VARCHAR)
-                        ELSE CAST(json_merge_patch(to_json({base_obs}),
-                                                   CAST(source_fields AS JSON)) AS VARCHAR)
-                   END AS line
-            FROM observations
-            ORDER BY series_id, year, period
-        """
-        series_shards = self._stream_shards(series_sql, "series")
-        obs_shards = self._stream_shards(obs_sql, "observations")
+        joins = self._joins
+        label_receipts = self._label_receipts
+        series_shards = self._series_shards
+        obs_shards = self._obs_shards
+        empty = self._empty
 
         exported_series = sum(s["rows"] for s in series_shards)
         exported_observations = sum(s["rows"] for s in obs_shards)
@@ -1459,13 +1535,7 @@ class Engine:
         self.stats.exported_observations = exported_observations
         if (exported_series, exported_observations) != (self.stats.series, self.stats.observations):
             raise RuntimeError("export counts do not reconcile with processed series/observations")
-        empty, year_min, year_max = self.con.execute("""
-            SELECT (SELECT count(*) FROM catalog c
-                    ANTI JOIN (SELECT DISTINCT series_id FROM observations) o
-                      ON o.series_id = c.series_id),
-                   (SELECT min(year) FROM observations),
-                   (SELECT max(year) FROM observations)
-        """).fetchone()
+        year_min, year_max = self._folded["year_min"], self._folded["year_max"]
         card = {
             "program": self.program, "pipeline_version": PIPELINE_VERSION,
             "listing_sha256": extra.get("listing_sha256"), "files": extra.get("files", []),
@@ -1895,7 +1965,8 @@ def main(argv: list[str] | None = None) -> int:
     if args.offline and not only:
         print("--offline requires --only", file=sys.stderr)
         return 2
-    print(f"duckdb memory_limit={cfg.memory_limit}", flush=True)
+    print("reading each series in order and writing it once; "
+          "observations are not loaded into a table", flush=True)
     log = run_all(cfg, only=only, force=args.force, offline=args.offline)
     print(json.dumps({k: log[k] for k in ("prefixes", "failed", "not_reached", "stopped_early",
                                           "finished_utc") if k in log}, indent=2))

@@ -1,4 +1,5 @@
 import hashlib
+import json
 import threading
 import time
 
@@ -104,15 +105,38 @@ def test_changed_file_between_runs_redownloads(tmp_path):
 
 
 def test_interrupted_download_leaves_part_and_resumes_only_on_206(tmp_path):
-    # Interrupted: transport error mid-body -> .part kept, no final file.
+    # Resume only when the sidecar proves this .part belongs to the same URL/validator.
     part = tmp_path / "bd.series.part"
     part.write_bytes(b"partial-")
+    (tmp_path / "bd.series.part.json").write_text(json.dumps({
+        "source_url": "https://x/bd/bd.series",
+        "validator": '"e1"',
+        "remote_size": 12,
+    }))
     def handler(request):
         assert request.headers.get("Range") == "bytes=8-"
-        return httpx.Response(206, content=b"rest", headers={"Content-Length": "4"})
-    r = dl(httpx.MockTransport(handler)).download_one(rec(), tmp_path)
+        assert request.headers.get("If-Range") == '"e1"'
+        return httpx.Response(
+            206, content=b"rest",
+            headers={"Content-Length": "4", "Content-Range": "bytes 8-11/12",
+                     "ETag": '"e1"'})
+    r = dl(httpx.MockTransport(handler)).download_one(rec(size=12), tmp_path)
     assert r.download_status == "downloaded"
     assert (tmp_path / "bd.series").read_bytes() == b"partial-rest"
+    assert not part.exists() and not (tmp_path / "bd.series.part.json").exists()
+
+
+def test_bare_partial_without_sidecar_restarts_from_scratch(tmp_path):
+    # A leftover .part with no matching resume metadata must not append blindly.
+    (tmp_path / "bd.series.part").write_bytes(b"STALE!!!")
+    seen = {}
+    def handler(request):
+        seen["range"] = request.headers.get("Range")
+        return httpx.Response(200, content=b"full-body", headers={"ETag": '"e2"'})
+    r = dl(httpx.MockTransport(handler)).download_one(rec(), tmp_path)
+    assert r.download_status == "downloaded"
+    assert seen.get("range") is None
+    assert (tmp_path / "bd.series").read_bytes() == b"full-body"
 
 
 def test_decoding_error_is_retryable_and_part_discarded(tmp_path):

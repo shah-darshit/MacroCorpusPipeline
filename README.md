@@ -39,7 +39,7 @@ That is the only command a new user needs. It lists the LABSTAT root, then for e
 
 If BLS throttles a catalog (HTTP 429), the run waits, then tries that catalog again; files that already downloaded are not fetched twice. Catalogs still blocked get one more try at the end of the run. `--catalog-retries 0` turns this off.
 
-DuckDB memory defaults to `auto` (about 60% of the job or VM allocation, at least 1GB). On a large VM use an explicit budget, for example `python run.py --memory-limit 16GB`.
+Each survey is read in order from the BLS file and written once. Values are not copied into a second table. See [README-streaming.md](README-streaming.md) for why the old table ran out of memory on large catalogs such as CS and CA.
 
 `--only WS,CU` is for tests and debugging. It is not required to process a catalog.
 
@@ -81,3 +81,5 @@ The pipeline reads the header row of each file. A complete data file (`AllItems`
 ## More detail
 
 [docs/architecture.md](docs/architecture.md) — how one run moves from the directory listing to the output files
+
+[README-streaming.md](README-streaming.md) — why large surveys ran out of memory, and how a survey is written without a second copy
