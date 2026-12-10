@@ -222,6 +222,45 @@ def test_shards_roll_without_splitting_a_series(tmp_path, monkeypatch):
     assert load_series(out, "S003")["observations"][0]["value"] == "3"
 
 
+def test_multi_year_history_is_not_collapsed_to_one_point(tmp_path):
+    """Regression for 'downloaded but only one data point': keep every year/period."""
+    raw = tmp_path / "raw"
+    raw.mkdir()
+    (raw / "xx.series").write_text(
+        "series_id\tbegin_year\tbegin_period\tend_year\tend_period\n"
+        "XX1\t2011\tA01\t2020\tA01\n")
+    header = "series_id\tyear\tperiod\tvalue\tfootnote_codes\n"
+    history = "".join(f"XX1\t{y}\tA01\t{y - 2000}\t\n" for y in range(2011, 2021))
+    (raw / "xx.data.1.AllData").write_text(header + history)
+    # Current is a one-year subset; must not replace AllData history.
+    (raw / "xx.data.0.Current").write_text(header + "XX1\t2020\tA01\t20\t\n")
+    out = tmp_path / "out"
+    stats, _ = process_catalog(raw, out, "XX")
+    row = load_series(out, "XX1")
+    years = [o["year"] for o in row["observations"]]
+    assert stats.observations == 10
+    assert years == [str(y) for y in range(2011, 2021)]
+    assert row.get("observation_count") == 10
+
+
+def test_ca_like_biennial_series_can_legitimately_have_one_value(tmp_path):
+    """CA/CS-style catalogs often publish begin_year==end_year; one obs is correct."""
+    raw = tmp_path / "raw"
+    raw.mkdir()
+    (raw / "ca.series").write_text(
+        "series_id\tbegin_year\tbegin_period\tend_year\tend_period\n"
+        "CAU00X00000013000\t2024\tA01\t2024\tA01\n")
+    (raw / "ca.data.1.AllData").write_text(
+        "series_id\tyear\tperiod\tvalue\tfootnote_codes\n"
+        "CAU00X00000013000\t2024\tA01\t54.9\t\n")
+    out = tmp_path / "out"
+    stats, _ = process_catalog(raw, out, "CA")
+    row = load_series(out, "CAU00X00000013000")
+    assert stats.observations == 1
+    assert len(row["observations"]) == 1
+    assert row["observations"][0]["value"] == "54.9"
+
+
 def test_low_memory_limit_on_many_short_series(tmp_path):
     raw = tmp_path / "raw"
     raw.mkdir()

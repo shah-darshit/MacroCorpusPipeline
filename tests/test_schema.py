@@ -72,7 +72,14 @@ def test_crosswalk_is_not_joined_on_its_first_column(tmp_path):
         "series_id\tyear\tperiod\taspect_type\tvalue\nFAU00X00000080N00\t2023\tA01\tR\t1\n")
     schema = infer_schema(tmp_path, "FA")
     by_table = {m.table: m for m in schema.mappings}
-    assert by_table["category"].links_to == []
+    # Composite lookup: category_text is keyed by case_code + category_code
+    # (same pattern as PPI product names), not by the first column alone.
+    assert by_table["category"].key_columns == ["case_code", "category_code"]
+    assert by_table["category"].catalog_keys == ["case_code", "category_code"]
+    assert by_table["category"].links_to == ["category_code"]
+    assert by_table["category"].context_column == "case_code"
+    assert by_table["category"].label_col == "category_text"
     assert by_table["category2"].links_to == ["category_code"]
+    assert by_table["category2"].key_columns == ["category_code"]
     assert by_table["category2"].label_col == "category_text"
     assert schema.auxiliary == ["fa.aspect"]
